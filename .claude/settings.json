@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m pip show langgraph)",
+      "Bash(/Users/chupeng/Documents/Meng_CCDS/insurance_recommend/.venv/bin/python -m ipykernel install --user --name insurance_recommend --display-name \"Insurance Recommend \\(Python 3.11\\)\")",
+      "Bash(/Users/chupeng/Documents/Meng_CCDS/insurance_recommend/.venv/bin/pip install *)",
+      "Bash(python3 -m venv .venv)",
+      "Bash(curl -s -X POST http://localhost:8000/chat -H 'Content-Type: application/json' -d '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"intent_confirmed\":false,\"is_sufficient\":false,\"missing_fields\":[],\"sufficiency_reason\":\"\",\"turn_count\":0}')",
+      "Bash(node --check /Users/chupeng/Documents/Meng_CCDS/insurance_recommend/frontend/app.js)",
+      "Bash(python -c ' *)",
+      "Bash(python -c \"import sys; print\\(sys.executable\\)\")",
+      "Bash(python -c \"import langgraph\")",
+      "Bash(conda env *)",
+      "Bash(.venv/bin/python -c \"import langgraph; print\\('ok'\\)\")"
+    ]
+  }
+}

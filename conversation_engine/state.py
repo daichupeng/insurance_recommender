@@ -13,6 +13,10 @@ class ConversationState(TypedDict):
     # Incrementally built user profile — updated after each turn
     user_profile: Optional[UserRequirements]
 
+    # Set to True once the user has expressed intent to buy life insurance.
+    # Persists across turns — never reset to False once confirmed.
+    intent_confirmed: bool
+
     # Sufficiency assessment from the assess node
     is_sufficient: bool
     missing_fields: List[str]   # human-readable list of what's still needed

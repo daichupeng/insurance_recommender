@@ -4,9 +4,14 @@ Conversation Engine
 A LangGraph graph that chats with the user to gather insurance requirements.
 
 Graph topology (per turn):
-    START → assess → (chat | END-sufficient)
+    START → intent_detect → (off_topic → END)
+                          → (on_topic  → assess → chat | END-sufficient)
 
 Nodes:
+    intent_detect — Fast LLM check on the latest user message.  Detects whether
+                    the user intends to buy life insurance.  Once confirmed the
+                    flag persists for all future turns and this node is bypassed.
+
     assess — Structured-output LLM call that inspects the conversation history,
              extracts/updates the user profile, and decides whether enough
              information is present to run the recommendation engine.
@@ -39,8 +44,43 @@ logger = logging.getLogger(__name__)
 
 _llm = ChatOpenAI(model="gpt-4o", temperature=0.3, api_key=os.getenv("OPENAI_API_KEY"))
 _assessor = ChatOpenAI(model="gpt-4o", temperature=0, api_key=os.getenv("OPENAI_API_KEY"))
+_intent_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, api_key=os.getenv("OPENAI_API_KEY"))
 
 MAX_TURNS = 10  # safety cap before forcing a recommendation attempt
+
+
+# ── Structured output for intent detection ────────────────────────────────────
+
+class _IntentResult(BaseModel):
+    intends_to_buy: bool = Field(
+        description=(
+            "True if the user's message expresses any intention, interest, or desire "
+            "to buy, get, explore, or learn about purchasing life insurance for themselves "
+            "or a family member.  False for everything else."
+        )
+    )
+    off_topic_reply: str = Field(
+        default="",
+        description=(
+            "Only when intends_to_buy is False: a short, friendly reply (1-2 sentences) "
+            "that acknowledges the user's message and gently notes that this assistant "
+            "specialises in Singapore life insurance.  Empty string when intends_to_buy is True."
+        )
+    )
+
+
+_INTENT_SYSTEM = """\
+You are a classifier for an insurance advisory chatbot.
+
+Your only job is to decide whether the user's latest message shows any intention,
+interest, or desire to purchase or explore life insurance.
+
+Interpret broadly — phrases like "I need coverage", "looking for a plan",
+"what policies are there", "protect my family", "how much would it cost" all count.
+
+If the user is asking something completely unrelated to life insurance, set
+intends_to_buy=false and write a brief, warm off_topic_reply.
+"""
 
 
 # ── Structured output for sufficiency assessment ───────────────────────────────
@@ -50,7 +90,7 @@ class _SufficiencyAssessment(BaseModel):
         description=(
             "True only when ALL required fields below are known and unambiguous. "
             "Required for ALL product types: age or dob, gender, smoker status, "
-            "product_type, sum_assured. "
+            "product_type, sum_assured, critical illness coverage. "
             "Required for TERM or ENDOWMENT only: coverage_term (years). "
             "Required for WHOLE LIFE only: premium_term (years the user will pay premiums). "
             "For whole life, coverage_term is NOT required — set it to 99 as a placeholder. "
@@ -157,6 +197,54 @@ def _history_text(messages: List[dict]) -> str:
     return "\n".join(lines)
 
 
+# ── Node: intent_detect ───────────────────────────────────────────────────────
+
+def intent_detect_node(state: ConversationState) -> dict:
+    """Classify the latest user message.  Short-circuits once intent_confirmed=True."""
+    # Once confirmed, stay confirmed — never re-classify
+    if state.get("intent_confirmed"):
+        return {}
+
+    messages = state.get("messages", [])
+
+    # Find the latest user message
+    latest_user = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            latest_user = m.get("content", "")
+            break
+
+    if not latest_user:
+        return {"intent_confirmed": False}
+
+    try:
+        detector = _intent_llm.with_structured_output(_IntentResult)
+        result: _IntentResult = detector.invoke([
+            SystemMessage(content=_INTENT_SYSTEM),
+            HumanMessage(content=latest_user),
+        ])
+        logger.info("[ConversationEngine] intent: intends_to_buy=%s", result.intends_to_buy)
+    except Exception as exc:
+        logger.error("[ConversationEngine] intent_detect_node error: %s", exc)
+        # On failure, assume off-topic to avoid spamming downstream nodes
+        return {
+            "intent_confirmed": False,
+            "messages": [{"role": "assistant", "content": "Sorry, I had a hiccup. Could you repeat that?"}],
+        }
+
+    if result.intends_to_buy:
+        return {"intent_confirmed": True}
+
+    reply = result.off_topic_reply or (
+        "I specialise in Singapore life insurance. "
+        "Let me know if you'd like help finding a policy!"
+    )
+    return {
+        "intent_confirmed": False,
+        "messages": [{"role": "assistant", "content": reply}],
+    }
+
+
 # ── Node: chat ─────────────────────────────────────────────────────────────────
 
 def chat_node(state: ConversationState) -> dict:
@@ -244,6 +332,13 @@ def assess_node(state: ConversationState) -> dict:
 
 # ── Routing ───────────────────────────────────────────────────────────────────
 
+def _route_after_intent(state: ConversationState) -> str:
+    """Skip profiling when the user hasn't expressed intent to buy."""
+    if state.get("intent_confirmed"):
+        return "assess"
+    return "end"
+
+
 def _route_after_assess(state: ConversationState) -> str:
     """
     If the profile is sufficient (or max turns hit), skip the chat node and go
@@ -264,12 +359,16 @@ def _route_after_assess(state: ConversationState) -> str:
 def build_graph() -> StateGraph:
     g = StateGraph(ConversationState)
 
-    g.add_node("chat",   chat_node)
+    g.add_node("intent_detect", intent_detect_node)
     g.add_node("assess", assess_node)
+    g.add_node("chat",   chat_node)
 
-    # Each turn: START → assess → chat → END  (normal, still gathering info)
-    #            START → assess → END          (sufficient — frontend fires SSE)
-    g.add_edge(START, "assess")
+    # Turn 1+: START → intent_detect → (off-topic → END | on-topic → assess → chat | END)
+    g.add_edge(START, "intent_detect")
+    g.add_conditional_edges("intent_detect", _route_after_intent, {
+        "assess": "assess",
+        "end":    END,
+    })
     g.add_conditional_edges("assess", _route_after_assess, {
         "chat": "chat",
         "end":  END,

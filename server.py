@@ -10,10 +10,13 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
+import queue
 import threading
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
@@ -56,11 +59,24 @@ _FRONTEND = Path(__file__).parent / "frontend"
 app.mount("/static", StaticFiles(directory=str(_FRONTEND)), name="static")
 
 
+# ── Comparison session registry ────────────────────────────────────────────────
+
+@dataclasses.dataclass
+class _CompareSession:
+    answer_queue: queue.Queue        # blocking; comparison thread reads from here
+    event_queue: asyncio.Queue       # async; SSE generator reads from here
+    loop: asyncio.AbstractEventLoop  # captured in async context; used by thread
+    thread: threading.Thread
+
+_compare_sessions: Dict[str, _CompareSession] = {}
+
+
 # ── Request / Response models ─────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
     messages: List[Dict[str, str]] = []
     user_profile: Optional[Dict[str, Any]] = None
+    intent_confirmed: bool = False
     is_sufficient: bool = False
     missing_fields: List[str] = []
     sufficiency_reason: str = ""
@@ -71,6 +87,7 @@ class ChatResponse(BaseModel):
     reply: str
     messages: List[Dict[str, str]]
     user_profile: Optional[Dict[str, Any]]
+    intent_confirmed: bool
     is_sufficient: bool
     missing_fields: List[str]
     sufficiency_reason: str
@@ -87,9 +104,14 @@ async def serve_index():
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
     """Run one conversation turn and return the updated state."""
+    from fastapi import HTTPException
     from conversation_engine.graph import app as conv_app
     from conversation_engine.state import ConversationState
     from schema.models import UserRequirements
+
+    # Refuse new turns once requirements are gathered — recommendation is running.
+    if req.is_sufficient:
+        raise HTTPException(status_code=423, detail="Conversation locked: recommendation in progress.")
 
     profile: Optional[UserRequirements] = None
     if req.user_profile:
@@ -101,6 +123,7 @@ async def chat(req: ChatRequest):
     state: ConversationState = {
         "messages": req.messages,
         "user_profile": profile,
+        "intent_confirmed": req.intent_confirmed,
         "is_sufficient": req.is_sufficient,
         "missing_fields": req.missing_fields,
         "sufficiency_reason": req.sufficiency_reason,
@@ -127,6 +150,7 @@ async def chat(req: ChatRequest):
         reply=reply,
         messages=result.get("messages", []),
         user_profile=updated_profile.model_dump() if updated_profile else None,
+        intent_confirmed=result.get("intent_confirmed", False),
         is_sufficient=result.get("is_sufficient", False),
         missing_fields=result.get("missing_fields", []),
         sufficiency_reason=result.get("sufficiency_reason", ""),
@@ -325,29 +349,32 @@ async def _simulator_build_stream(
         try:
             from tools.policy_tools import load_policy_document
             from recommendation_engine.subagents.claim_info_retriever import ClaimInfoRetriever
-            from recommendation_engine.subagents.scenario_coder import ScenarioCoder, load_schemas
+            from recommendation_engine.subagents.scenario_coder import ScenarioCoder, codebank_path, load_schemas
 
-            doc = load_policy_document(policy_name)
-            if not doc:
-                _put("error", {"message": f"No document found for '{policy_name}'. Cannot build simulator."})
-                return
+            if codebank_path(policy_name).exists():
+                _put("status", f"Simulator already exists for '{policy_name}'. Loading schemas…")
+            else:
+                doc = load_policy_document(policy_name)
+                if not doc:
+                    _put("error", {"message": f"No document found for '{policy_name}'. Cannot build simulator."})
+                    return
 
-            _put("status", f"Retrieving claim scenarios for {policy_name}…")
-            retriever = ClaimInfoRetriever(retrieval="document")
-            results = retriever.retrieve(
-                policy_name=policy_name,
-                policy_document=doc,
-            )
+                _put("status", f"Retrieving claim scenarios for {policy_name}…")
+                retriever = ClaimInfoRetriever(retrieval="document")
+                results = retriever.retrieve(
+                    policy_name=policy_name,
+                    policy_document=doc,
+                )
 
-            scenarios_found = [r.scenario_key for r in results if r.sufficient]
-            _put("status", f"Found scenarios: {', '.join(scenarios_found) or 'none'}. Generating simulator code…")
+                scenarios_found = [r.scenario_key for r in results if r.sufficient]
+                _put("status", f"Found scenarios: {', '.join(scenarios_found) or 'none'}. Generating simulator code…")
 
-            coder = ScenarioCoder()
-            coder.generate(
-                policy_name=policy_name,
-                retrieval_results=results,
-                force=True,
-            )
+                coder = ScenarioCoder()
+                coder.generate(
+                    policy_name=policy_name,
+                    retrieval_results=results,
+                    force=True,
+                )
 
             _put("status", "Simulator built. Loading schemas…")
             schemas = load_schemas(policy_name)
@@ -392,6 +419,127 @@ async def simulator_run(req: SimulatorRunRequest):
         None, run_simulator, req.policy_name, req.inputs
     )
     return JSONResponse(content=result)
+
+
+# ── Comparison engine endpoints ───────────────────────────────────────────────
+
+class CompareStartRequest(BaseModel):
+    session_id: str
+    policy_names: List[str]
+    user_profile: Optional[Dict[str, Any]] = None
+
+
+class CompareReplyRequest(BaseModel):
+    session_id: str
+    text: str
+
+
+def _compare_sse_put(session: _CompareSession, event: str, data: Any):
+    """Thread-safe enqueue of an SSE-formatted string into the async event queue."""
+    payload = data if isinstance(data, str) else json.dumps(data, default=str)
+    msg = f"event: {event}\ndata: {payload}\n\n"
+    session.loop.call_soon_threadsafe(session.event_queue.put_nowait, msg)
+
+
+def _run_comparison(
+    session_id: str,
+    policy_names: List[str],
+    user_requirements: Any,
+    session: _CompareSession,
+) -> None:
+    """Background thread: runs Planner and bridges ask_user to the SSE stream."""
+    try:
+        from comparison_engine.workflow import Planner
+
+        def ask_fn(question: str) -> str:
+            # Send the question to the frontend via SSE
+            _compare_sse_put(session, "ask_user", {"question": question})
+            # Block until /compare/reply delivers the answer
+            return session.answer_queue.get()
+
+        _compare_sse_put(session, "status", "Starting comparison…")
+        planner = Planner(ask_fn=ask_fn)
+        recommendation = planner.run(policy_names, user_requirements)
+        _compare_sse_put(session, "result", {"text": recommendation})
+        _compare_sse_put(session, "done", {})
+    except Exception as exc:
+        logger.error("[Compare] session %s error: %s", session_id, exc, exc_info=True)
+        _compare_sse_put(session, "error", {"message": str(exc)})
+    finally:
+        # Sentinel closes the SSE generator
+        session.loop.call_soon_threadsafe(session.event_queue.put_nowait, None)
+        _compare_sessions.pop(session_id, None)
+
+
+@app.post("/compare/start")
+async def compare_start(req: CompareStartRequest):
+    """Create a comparison session and start the engine in the background."""
+    from fastapi import HTTPException
+    from schema.models import UserRequirements
+
+    if not 2 <= len(req.policy_names) <= 5:
+        raise HTTPException(status_code=422, detail="Select between 2 and 5 policies.")
+
+    if req.session_id in _compare_sessions:
+        raise HTTPException(status_code=409, detail="Session already exists.")
+
+    user_req: UserRequirements
+    if req.user_profile:
+        try:
+            user_req = UserRequirements(**req.user_profile)
+        except Exception:
+            user_req = UserRequirements()
+    else:
+        user_req = UserRequirements()
+
+    session = _CompareSession(
+        answer_queue=queue.Queue(),
+        event_queue=asyncio.Queue(),
+        loop=asyncio.get_event_loop(),
+        thread=threading.Thread(target=lambda: None, daemon=True),  # placeholder
+    )
+    session.thread = threading.Thread(
+        target=_run_comparison,
+        args=(req.session_id, req.policy_names, user_req, session),
+        daemon=True,
+    )
+    _compare_sessions[req.session_id] = session
+    session.thread.start()
+    return {"session_id": req.session_id}
+
+
+@app.get("/compare/stream")
+async def compare_stream(session_id: str):
+    """SSE stream for a running comparison session."""
+    from fastapi import HTTPException
+
+    session = _compare_sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    async def _generate() -> AsyncGenerator[str, None]:
+        while True:
+            item = await session.event_queue.get()
+            if item is None:
+                break
+            yield item
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/compare/reply", status_code=204)
+async def compare_reply(req: CompareReplyRequest):
+    """Deliver the user's answer to a waiting comparison engine."""
+    from fastapi import HTTPException
+
+    session = _compare_sessions.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found or already finished.")
+    session.answer_queue.put(req.text)
 
 
 # ── Dev entry point ────────────────────────────────────────────────────────────

@@ -11,39 +11,18 @@ INPUT_SCHEMA = [
         "label": "Policy Year",
         "type": "integer",
         "default": 1,
-        "description": "The current year of the policy since inception."
+        "description": "The current year of the policy in force."
     },
     {
-        "key": "age_of_life_insured",
-        "label": "Age of Life Insured",
-        "type": "integer",
-        "default": 0,
-        "description": "The current age of the life insured."
-    },
-    {
-        "key": "outstanding_premiums",
-        "label": "Outstanding Premiums",
-        "type": "number",
-        "default": 0,
-        "description": "Total unpaid premiums that are due."
-    },
-    {
-        "key": "future_installment_premiums",
-        "label": "Future Installment Premiums",
-        "type": "number",
-        "default": 0,
-        "description": "Future premiums required to complete the policy year's premiums."
-    },
-    {
-        "key": "participating_fund_performance",
-        "label": "Participating Fund Performance",
+        "key": "illustrated_return_rate",
+        "label": "Illustrated Return Rate",
         "type": "select",
         "default": "4.25",
         "options": [
             {"value": "4.25", "label": "4.25% Illustrated Rate"},
             {"value": "3.00", "label": "3.00% Illustrated Rate"}
         ],
-        "description": "The performance rate of the participating fund affecting bonus rates."
+        "description": "The assumed rate of return for calculating bonuses."
     },
     {
         "key": "event",
@@ -51,65 +30,59 @@ INPUT_SCHEMA = [
         "type": "select",
         "default": "death",
         "options": [
-            {"value": "death", "label": "Death"}
+            {"value": "death", "label": "Death"},
+            {"value": "critical_illness", "label": "Critical Illness"},
+            {"value": "tpd", "label": "Total Permanent Disability"}
         ]
     }
 ]
 
 OUTPUT_SCHEMA = [
-    {
-        "key": "total_payout",
-        "label": "Total Paid Amount",
-        "type": "number",
-        "description": "Final net payout after all calculations and deductions."
-    }
+    {"key": "total_payout", "label": "Total Paid Amount", "type": "number", "description": "Final net payout for the selected event."},
+    {"key": "death_benefit", "label": "Death Benefit", "type": "number", "description": "Calculated death benefit."},
+    {"key": "ci_benefit", "label": "Critical Illness Benefit", "type": "number", "description": "Calculated critical illness benefit."},
+    {"key": "tpd_benefit", "label": "TPD Benefit", "type": "number", "description": "Calculated total permanent disability benefit."}
 ]
 
 def simulate(inputs):
+    sum_insured = float(inputs.get("sum_insured", 0))
+    policy_year = int(inputs.get("policy_year", 1))
+    illustrated_return_rate = inputs.get("illustrated_return_rate", "4.25")
     event = inputs.get("event", "death")
+
+    terminal_bonus_rates = {
+        1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.45,
+        6: 0.45, 7: 0.45, 8: 0.45, 9: 0.45, 10: 0.9,
+        11: 0.9, 12: 0.9, 13: 0.9, 14: 0.9
+    }
+
+    death_benefit = 0
+    ci_benefit = 0
+    tpd_benefit = 0
+
     if event == "death":
-        sum_insured = inputs.get("sum_insured", 0)
-        policy_year = inputs.get("policy_year", 1)
-        age_of_life_insured = inputs.get("age_of_life_insured", 0)
-        outstanding_premiums = inputs.get("outstanding_premiums", 0)
-        future_installment_premiums = inputs.get("future_installment_premiums", 0)
-        participating_fund_performance = inputs.get("participating_fund_performance", "4.25")
+        reversionary_bonus = sum_insured * (5 if illustrated_return_rate == "4.25" else 2.8) / 1000
+        accumulated_reversionary_bonus = reversionary_bonus * policy_year
+        terminal_bonus = accumulated_reversionary_bonus * terminal_bonus_rates.get(policy_year, 0)
+        death_benefit = max(sum_insured + accumulated_reversionary_bonus + terminal_bonus, sum_insured)
+        total_payout = death_benefit
 
-        reversionary_bonus_rate_table = {
-            "4.25": 5,
-            "3.00": 2.8
-        }
-        compounding_rate_table = {
-            "4.25": 0.005,
-            "3.00": 0.0028
-        }
+    elif event == "critical_illness":
+        # Assuming the critical illness is "Angioplasty & Other Invasive Treatment for Coronary Artery"
+        angioplasty_payout = min(0.10 * sum_insured, 25000)
+        ci_benefit = angioplasty_payout
+        total_payout = ci_benefit
 
-        reversionary_bonus_rate = reversionary_bonus_rate_table.get(participating_fund_performance, 0)
-        compounding_rate = compounding_rate_table.get(participating_fund_performance, 0)
+    elif event == "tpd":
+        tpd_benefit = sum_insured
+        total_payout = tpd_benefit
 
-        reversionary_bonus = sum_insured * reversionary_bonus_rate / 1000
-
-        if policy_year < 3:
-            compounded_reversionary_bonus = 0
-        else:
-            compounded_reversionary_bonus = reversionary_bonus * (1 + compounding_rate) ** (policy_year - 3)
-
-        if age_of_life_insured < 88:
-            guaranteed_death_benefit = sum_insured * 1
-        else:
-            guaranteed_death_benefit = sum_insured
-
-        total_benefit_before_deductions = max(sum_insured + compounded_reversionary_bonus, guaranteed_death_benefit)
-
-        final_death_benefit = total_benefit_before_deductions - outstanding_premiums - future_installment_premiums
-
-        return {
-            "total_payout": final_death_benefit
-        }
-    else:
-        return {
-            "total_payout": 0
-        }
+    return {
+        "total_payout": total_payout,
+        "death_benefit": death_benefit,
+        "ci_benefit": ci_benefit,
+        "tpd_benefit": tpd_benefit
+    }
 
 if __name__ == "__main__":
     import json, sys

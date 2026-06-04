@@ -3,15 +3,22 @@
 let state = {
   messages: [],
   user_profile: null,
+  intent_confirmed: false,
   is_sufficient: false,
   missing_fields: [],
   sufficiency_reason: '',
   turn_count: 0,
+  mode: 'conversation',  // 'conversation' | 'comparison'
 };
 
 let policyCards = {};      // policy_name → card DOM element
 let policyData  = {};      // policy_name → raw policy card data
 let recommendStarted = false;
+
+// Compare state
+let selectedPolicies = new Set();  // policy_name strings
+let compareSessionId = null;
+let compareEvtSource = null;
 
 // Simulator state
 let simState = {
@@ -37,6 +44,13 @@ const statusText   = document.getElementById('status-text');
 const policyGrid   = document.getElementById('policy-grid');
 const resultsCount = document.getElementById('results-count');
 
+// Compare bar
+const compareBar     = document.getElementById('compare-bar');
+const compareCount   = document.getElementById('compare-count');
+const compareBtn     = document.getElementById('compare-btn');
+
+compareBtn.addEventListener('click', startComparison);
+
 // Simulator drawer
 const simDrawer      = document.getElementById('sim-drawer');
 const simDrawerTitle = document.getElementById('sim-drawer-title');
@@ -49,7 +63,8 @@ simDrawerClose.addEventListener('click', closeSimDrawer);
 
 document.addEventListener('DOMContentLoaded', () => {
   autoGrow(userInput);
-  sendGreeting();
+  appendMessage('assistant', 'Hi! I can help you find life insurance in Singapore. What are you looking for?');
+  userInput.focus();
 });
 
 /* ── Auto-grow textarea ─────────────────────────────────────────── */
@@ -61,21 +76,6 @@ function autoGrow(el) {
   });
 }
 
-/* ── Send greeting on load ──────────────────────────────────────── */
-
-async function sendGreeting() {
-  setLoading(true);
-  try {
-    const res = await callChat();
-    applyState(res);
-    appendMessage('assistant', res.reply);
-  } catch (e) {
-    appendMessage('assistant', 'Hello! I\'m here to help you find insurance. What can I help you with?');
-  }
-  setLoading(false);
-  userInput.focus();
-}
-
 /* ── Form submit ────────────────────────────────────────────────── */
 
 chatForm.addEventListener('submit', async (e) => {
@@ -84,10 +84,30 @@ chatForm.addEventListener('submit', async (e) => {
   if (!text || sendBtn.disabled) return;
 
   appendMessage('user', text);
-  state.messages.push({ role: 'user', content: text });
   userInput.value = '';
   userInput.style.height = 'auto';
 
+  // ── Comparison mode: deliver answer to waiting engine ──────────
+  if (state.mode === 'comparison') {
+    setLoading(true);
+    try {
+      await fetch('/compare/reply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: compareSessionId, text }),
+      });
+    } catch {
+      appendMessage('assistant', 'Failed to send reply. Please try again.');
+    }
+    setLoading(false);
+    userInput.focus();
+    return;
+  }
+
+  // ── Conversation mode: hard lock once recommendation started ───
+  if (state.is_sufficient) return;
+
+  state.messages.push({ role: 'user', content: text });
   setLoading(true);
 
   try {
@@ -95,24 +115,21 @@ chatForm.addEventListener('submit', async (e) => {
     const wasSufficient = state.is_sufficient;
     applyState(res);
 
-    // When is_sufficient flips to true the conversation graph skips the chat
-    // node, so the server returns the same last assistant message that was
-    // already shown.  Only append a new bubble when a fresh reply was generated
-    // (i.e. we weren't already sufficient before this turn).
     if (!wasSufficient) {
       appendMessage('assistant', res.reply);
     }
 
-    // Once sufficient, trigger recommendation engine (once only)
     if (res.is_sufficient && !recommendStarted) {
       recommendStarted = true;
+      lockInput();
       startRecommendation(res.user_profile);
     }
-  } catch (e) {
+  } catch {
     appendMessage('assistant', 'Something went wrong. Please try again.');
   }
 
   setLoading(false);
+  if (!state.is_sufficient) userInput.focus();
 });
 
 /* ── Enter to submit (Shift+Enter = newline) ────────────────────── */
@@ -120,29 +137,38 @@ chatForm.addEventListener('submit', async (e) => {
 userInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    chatForm.dispatchEvent(new Event('submit'));
+    sendBtn.click();
   }
 });
 
 /* ── API: chat ──────────────────────────────────────────────────── */
 
 async function callChat() {
+  const { mode, ...chatPayload } = state;  // strip client-only fields
   const res = await fetch('/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(state),
+    body: JSON.stringify(chatPayload),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 function applyState(res) {
-  state.messages         = res.messages;
-  state.user_profile     = res.user_profile;
-  state.is_sufficient    = res.is_sufficient;
-  state.missing_fields   = res.missing_fields;
+  state.messages           = res.messages;
+  state.user_profile       = res.user_profile;
+  state.intent_confirmed   = res.intent_confirmed ?? state.intent_confirmed;
+  state.is_sufficient      = res.is_sufficient;
+  state.missing_fields     = res.missing_fields;
   state.sufficiency_reason = res.sufficiency_reason;
-  state.turn_count       = res.turn_count;
+  state.turn_count         = res.turn_count;
+}
+
+function lockInput() {
+  userInput.disabled = true;
+  userInput.readOnly = true;
+  userInput.placeholder = 'Searching for policies…';
+  sendBtn.disabled = true;
 }
 
 /* ── Recommendation engine via SSE ──────────────────────────────── */
@@ -230,6 +256,9 @@ function renderPolicyCard(policy) {
 
   card.innerHTML = `
     <div class="card-header">
+      <div class="card-select-wrap">
+        <input type="checkbox" class="card-checkbox" data-policy="${escHtml(key)}" aria-label="Select for comparison" />
+      </div>
       <div class="card-avatar" style="background:${avatarBg}">${escHtml(initial)}</div>
       <div class="card-name-block">
         <div class="card-policy-name">${escHtml(policy.policy_name)}</div>
@@ -266,6 +295,22 @@ function renderPolicyCard(policy) {
 
   // Wire the Simulator button
   card.querySelector('.sim-btn').addEventListener('click', () => openSimulator(key));
+
+  // Wire the selection checkbox
+  card.querySelector('.card-checkbox').addEventListener('change', (e) => {
+    if (e.target.checked) {
+      if (selectedPolicies.size >= 5) {
+        e.target.checked = false;
+        return;
+      }
+      selectedPolicies.add(key);
+      card.classList.add('selected');
+    } else {
+      selectedPolicies.delete(key);
+      card.classList.remove('selected');
+    }
+    updateCompareBar();
+  });
 
   policyCards[key] = card;
   policyGrid.appendChild(card);
@@ -324,6 +369,7 @@ function appendMessage(role, text) {
   wrap.appendChild(bubble);
   messagesEl.appendChild(wrap);
   messagesEl.scrollTop = messagesEl.scrollHeight;
+  return bubble;
 }
 
 /* ── Loading state ──────────────────────────────────────────────── */
@@ -360,6 +406,117 @@ function stringToColor(str) {
   let hash = 0;
   for (let i = 0; i < str.length; i++) hash = str.charCodeAt(i) + ((hash << 5) - hash);
   return palette[Math.abs(hash) % palette.length];
+}
+
+/* ── Compare bar ────────────────────────────────────────────────── */
+
+function updateCompareBar() {
+  const n = selectedPolicies.size;
+  if (n >= 2) {
+    compareBar.classList.remove('hidden');
+    compareCount.textContent = `${n} selected`;
+    compareBtn.disabled = false;
+  } else {
+    compareBar.classList.add('hidden');
+  }
+  // Disable unchecked checkboxes once 5 are selected
+  const atMax = n >= 5;
+  document.querySelectorAll('.card-checkbox').forEach(cb => {
+    if (!cb.checked) cb.disabled = atMax;
+  });
+}
+
+async function startComparison() {
+  if (selectedPolicies.size < 2) return;
+
+  // Close any existing comparison session
+  if (compareEvtSource) { compareEvtSource.close(); compareEvtSource = null; }
+
+  compareBtn.disabled = true;
+  compareSessionId = crypto.randomUUID();
+
+  // Unlock and switch to comparison mode
+  userInput.disabled = false;
+  userInput.readOnly = false;
+  userInput.placeholder = 'Answer the questions below…';
+  sendBtn.disabled = false;
+  state.mode = 'comparison';
+
+  appendMessage('assistant', `Starting comparison for: ${[...selectedPolicies].join(', ')}…`);
+
+  // Start the session on the server
+  try {
+    const res = await fetch('/compare/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: compareSessionId,
+        policy_names: [...selectedPolicies],
+        user_profile: state.user_profile,
+      }),
+    });
+    if (!res.ok) {
+      const { detail } = await res.json().catch(() => ({}));
+      appendMessage('assistant', `Could not start comparison: ${detail || res.status}`);
+      _resetCompareMode();
+      return;
+    }
+  } catch (err) {
+    appendMessage('assistant', `Network error starting comparison: ${err}`);
+    _resetCompareMode();
+    return;
+  }
+
+  // Open SSE stream
+  compareEvtSource = new EventSource(`/compare/stream?session_id=${compareSessionId}`);
+
+  compareEvtSource.addEventListener('status', (e) => {
+    // Silently swallow status updates (engine already said "Starting…")
+  });
+
+  compareEvtSource.addEventListener('ask_user', (e) => {
+    const { question } = JSON.parse(e.data);
+    appendMessage('assistant', question);
+    setLoading(false);
+    userInput.focus();
+  });
+
+  compareEvtSource.addEventListener('result', (e) => {
+    const { text } = JSON.parse(e.data);
+    const bubble = appendMessage('assistant', text);
+    if (bubble) bubble.classList.add('comparison-result');
+  });
+
+  compareEvtSource.addEventListener('done', () => {
+    compareEvtSource.close();
+    compareEvtSource = null;
+    _resetCompareMode();
+    appendMessage('assistant', 'Comparison complete. You can select new policies to compare again.');
+  });
+
+  compareEvtSource.addEventListener('error', (e) => {
+    let msg = 'An error occurred during comparison.';
+    try { msg = JSON.parse(e.data).message; } catch {}
+    appendMessage('assistant', `Comparison error: ${msg}`);
+    compareEvtSource.close();
+    compareEvtSource = null;
+    _resetCompareMode();
+  });
+
+  compareEvtSource.onerror = () => {
+    if (compareEvtSource && compareEvtSource.readyState === EventSource.CLOSED) return;
+    appendMessage('assistant', 'Connection lost during comparison.');
+    if (compareEvtSource) { compareEvtSource.close(); compareEvtSource = null; }
+    _resetCompareMode();
+  };
+}
+
+function _resetCompareMode() {
+  state.mode = 'conversation';
+  compareSessionId = null;
+  compareBtn.disabled = false;
+  // Re-lock input (recommendation is done, no further conversation needed)
+  lockInput();
 }
 
 /* ── Simulator ──────────────────────────────────────────────────── */
