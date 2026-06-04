@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>InsureIQ — Singapore Insurance Advisor</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+
+  <div id="app" class="app">
+
+    <!-- ── Left / Chat panel ───────────────────────────────────── -->
+    <div id="chat-panel" class="chat-panel">
+
+      <header class="chat-header">
+        <div class="logo">
+          <span class="logo-icon">◈</span>
+          <span class="logo-text">InsureIQ</span>
+        </div>
+        <p class="chat-subtitle">Your personal insurance advisor</p>
+      </header>
+
+      <div id="messages" class="messages" aria-live="polite"></div>
+
+      <div class="input-area">
+        <div id="typing-indicator" class="typing-indicator hidden">
+          <span></span><span></span><span></span>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <textarea
+            id="user-input"
+            class="user-input"
+            placeholder="Tell me about your insurance needs…"
+            rows="1"
+            autocomplete="off"
+          ></textarea>
+          <button type="submit" id="send-btn" class="send-btn" aria-label="Send">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+              <path d="M10 3L10 17M10 3L4 9M10 3L16 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+
+    </div>
+
+    <!-- ── Right / Results panel ───────────────────────────────── -->
+    <div id="results-panel" class="results-panel hidden">
+
+      <header class="results-header">
+        <h2 class="results-title">Matching Policies</h2>
+        <span id="results-count" class="results-count"></span>
+      </header>
+
+      <div id="status-bar" class="status-bar">
+        <div class="status-spinner"></div>
+        <span id="status-text" class="status-text">Searching…</span>
+      </div>
+
+      <div id="policy-grid" class="policy-grid"></div>
+
+      <!-- ── Simulator drawer (slides up from bottom of results panel) ── -->
+      <div id="sim-drawer" class="sim-drawer">
+        <div class="sim-drawer-handle" id="sim-drawer-handle"></div>
+        <div class="sim-drawer-header">
+          <div class="sim-drawer-title-block">
+            <span class="sim-drawer-icon">⚙</span>
+            <span id="sim-drawer-title" class="sim-drawer-title">Claim Simulator</span>
+          </div>
+          <button id="sim-drawer-close" class="sim-drawer-close" aria-label="Close simulator">✕</button>
+        </div>
+        <div id="sim-drawer-body" class="sim-drawer-body">
+          <!-- populated dynamically -->
+        </div>
+      </div>
+
+    </div>
+
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
